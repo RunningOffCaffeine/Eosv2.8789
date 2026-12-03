@@ -102,6 +102,7 @@ PY
 }
 
 # Preserve current databases before services are stopped.
+stop_if_running klipper
 [[ ! -f "$MOONRAKER_DB" ]] || sqlite_snapshot "$MOONRAKER_DB" "$recovery/moonraker-before.db"
 [[ ! -f "$SPOOLMAN_DB" ]] || sqlite_snapshot "$SPOOLMAN_DB" "$recovery/spoolman-before.db"
 

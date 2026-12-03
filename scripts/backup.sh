@@ -87,6 +87,12 @@ esac
 sqlite_snapshot "$spoolman_source" "$REPO/backups/spoolman/spoolman.db"
 log 'Spoolman database verified and saved.'
 
+# Ensure persistent EOS variables are included in the backup.
+[[ -s "$REPO/variables.cfg" ]] || \
+    die 'Persistent variables.cfg is missing or empty.'
+
+log 'Including persistent nozzle, filament and build-sheet variables.'
+
 log 'Staging configuration, database snapshots, and symlinks...'
 git add -A -- .
 
