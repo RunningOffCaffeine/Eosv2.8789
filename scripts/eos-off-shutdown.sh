@@ -5,9 +5,9 @@ set -Eeuo pipefail
 umask 077
 
 REPO="${EOS_CONFIG_DIR:-$HOME/printer_data/config}"
-BACKUP="$REPO/backup.sh"
-KASA="$REPO/eos-hs103.py"
-PLUG_SETTINGS="$REPO/eos-hs103.env"
+BACKUP="$REPO/scripts/backup.sh"
+KASA="$REPO/scripts/eos-hs103.py"
+PLUG_SETTINGS="$REPO/scripts/eos-hs103.env"
 MOONRAKER_URL="${EOS_MOONRAKER_URL:-http://127.0.0.1:7125}"
 
 log() { printf '[EOS OFF] %s\n' "$*"; }

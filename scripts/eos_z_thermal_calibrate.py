@@ -51,10 +51,33 @@ def fit(points):
     return slope, intercept, math.sqrt(statistics.mean(r*r for r in residuals)), (1-sum(r*r for r in residuals)/sst if sst else 0.0)
 
 
+def has_active_mesh(mesh):
+    # Kalico may report a cleared mesh as [[]] rather than [].
+    # A populated row is active even if all height values are zero.
+    return bool(mesh['profile_name']) or any(mesh['mesh_matrix']) or any(mesh['probed_matrix'])
+
+
+def dwell_seconds(a, sweep, index):
+    # The final baseline needs the same stabilization as the initial baseline.
+    if (sweep == 'heating' and index == 0) or (sweep == 'cooling' and index == a.measurements-1):
+        return a.initial_soak
+    return a.soak_time
+
+
 def self_test():
+    for empty in ([], [[]]):
+        assert not has_active_mesh(dict(profile_name='', mesh_matrix=empty, probed_matrix=empty))
+    assert has_active_mesh(dict(profile_name='default', mesh_matrix=[[]], probed_matrix=[[]]))
+    assert has_active_mesh(dict(profile_name='', mesh_matrix=[[0.0]], probed_matrix=[[]]))
+    assert has_active_mesh(dict(profile_name='', mesh_matrix=[[]], probed_matrix=[[0.0]]))
+    print('Mesh guard tests passed (empty, nested empty, named, and populated meshes).')
     s, _, rms, r2 = fit([(t, 0.1+0.00045*(t-150)) for t in (150,175,200,225,250)])
     assert abs(s-0.00045)<1e-12 and rms<1e-12 and abs(r2-1)<1e-12
     print('Synthetic regression test passed; no printer commands sent.')
+    timing = argparse.Namespace(initial_soak=300, soak_time=120, measurements=5)
+    assert [dwell_seconds(timing, 'heating', i) for i in range(5)] == [300,120,120,120,120]
+    assert [dwell_seconds(timing, 'cooling', i) for i in range(5)] == [120,120,120,120,300]
+    print('Initial, intermediate, and final soak timing tests passed.')
 
 
 def args():
@@ -62,8 +85,9 @@ def args():
     p.add_argument('--min-temp', type=float, default=150)
     p.add_argument('--max-temp', type=float, default=175)
     p.add_argument('--measurements', type=int, default=5, help='points per sweep, including endpoints')
-    p.add_argument('--soak-time', type=int, default=30, help='continuous seconds within +/- 1 C of target')
-    p.add_argument('--samples', type=int, default=3, help='Beacon samples at each point')
+    p.add_argument('--initial-soak', type=int, default=300, help='continuous seconds within +/- 1 C at initial and final baseline')
+    p.add_argument('--soak-time', type=int, default=120, help='continuous seconds within +/- 1 C at other points')
+    p.add_argument('--samples', type=int, default=5, help='Beacon samples at each point')
     p.add_argument('--output-dir', type=Path, default=Path.home()/'printer_data'/'logs')
     p.add_argument('--run', action='store_true', help='enable motion/heating after interactive confirmation')
     p.add_argument('--self-test', action='store_true')
@@ -74,8 +98,8 @@ def main():
     a = args()
     if a.self_test:
         self_test(); return
-    if not (math.isfinite(a.min_temp) and math.isfinite(a.max_temp) and 100 <= a.min_temp < a.max_temp <= 300 and a.max_temp-a.min_temp >= 20 and 3 <= a.measurements <= 20 and 10 <= a.soak_time <= 120 and 2 <= a.samples <= 5):
-        raise ValueError('Invalid parameters: require 100-300 C, span >=20 C, 3-20 points, 10-120s soak, 2-5 samples.')
+    if not (math.isfinite(a.min_temp) and math.isfinite(a.max_temp) and 100 <= a.min_temp < a.max_temp <= 300 and a.max_temp-a.min_temp >= 20 and 3 <= a.measurements <= 20 and 10 <= a.soak_time <= 600 and 10 <= a.initial_soak <= 900 and 2 <= a.samples <= 5):
+        raise ValueError('Invalid parameters: require 100-300 C, span >=20 C, 3-20 points, 10-600s step soak, 10-900s initial/final soak, 2-5 samples.')
     if api('/printer/info')['state'] != 'ready':
         raise RuntimeError('Klipper is not ready')
     objects = set(api('/printer/objects/list')['objects'])
@@ -100,8 +124,9 @@ def main():
     bed_temp = float(initial['heater_bed']['temperature'])
     if bed_target and abs(bed_temp-bed_target)>2:
         raise RuntimeError('Bed must be thermally stable before calibration')
-    if initial['extruder']['target'] != 0:
-        raise RuntimeError('Start with hotend target off (M104 S0)')
+    initial_target = float(initial['extruder']['target'])
+    if abs(initial_target)>0.05 and abs(initial_target-a.min_temp)>0.05:
+        raise RuntimeError('Start with hotend target off or at the minimum sweep temperature')
     if not all(k in initial['beacon'] for k in ('last_z_result','last_probe_result','last_probe_position')):
         raise RuntimeError('Installed Beacon does not expose expected contact result fields')
 
@@ -113,7 +138,7 @@ def main():
             raise RuntimeError('Home XYZ and complete QGL before calibration')
         if (not gm['absolute_coordinates'] or any(abs(float(v))>0.0001 for v in gm['homing_origin'][:3]) or any(abs(float(v)-float(w))>0.02 for v,w in zip(gm['gcode_position'][:3],th['position'][:3]))):
             raise RuntimeError('Require G90 and zero XYZ G-code offsets')
-        if s['bed_mesh']['mesh_matrix'] or s['bed_mesh']['profile_name']:
+        if has_active_mesh(s['bed_mesh']):
             raise RuntimeError('Clear active mesh before calibration (BED_MESH_CLEAR)')
         for n in thermal:
             if s[n].get('enabled',True) or abs(float(s[n].get('current_z_adjust',math.inf)))>0.0001:
@@ -137,12 +162,13 @@ def main():
         raise RuntimeError('Unexpected Z travel limits')
     print(f'Preflight passed: XY={xy}, bed={bed_temp:.1f} C, contact limit={limit:g} C, probe={command}.')
     print(f'Planned sweep: {a.min_temp:g} -> {a.max_temp:g} -> {a.min_temp:g} C, {2*a.measurements} points, {a.samples} contacts/point.')
+    print(f'Soak: initial/final {a.initial_soak}s; other points {a.soak_time}s, continuously within +/- 1 C.')
     if not a.run:
         print('Read-only preflight. Add --run to perform calibration.'); return
     print('Unload filament; clean nozzle; use a heat-safe metallic probing target; supervise throughout. No other UI or macro movements during this run.')
     if input('Type CALIBRATE to start: ') != 'CALIBRATE':
         print('Canceled before heating.'); return
-    guard(query(*names),0)
+    guard(query(*names),initial_target)
     a.output_dir.mkdir(parents=True,exist_ok=True)
     output=a.output_dir/('eos-nozzle-thermal-'+datetime.now().strftime('%Y%m%d-%H%M%S-%f')+'.csv')
     temps=[round(a.min_temp+(a.max_temp-a.min_temp)*i/(a.measurements-1),2) for i in range(a.measurements)]
@@ -154,10 +180,12 @@ def main():
             started=True
             gcode('G90\nG1 Z10 F300\nM400')
             for sweep, targets in [('heating',temps),('cooling',list(reversed(temps)))]:
-                for target in targets:
+                for index, target in enumerate(targets):
+                    dwell=dwell_seconds(a,sweep,index)
                     guard(query(*names))
                     gcode(f'M104 S{target:.2f}')
-                    deadline=time.monotonic()+480; stable=None
+                    print(f'{sweep:7s} target={target:g} C: waiting for {dwell}s of continuous stabilization',flush=True)
+                    deadline=time.monotonic()+480+dwell; stable=None
                     while True:
                         s=guard(query(*names),target)
                         now=time.monotonic()
@@ -165,7 +193,7 @@ def main():
                             raise RuntimeError(f'Temperature stabilization timed out at {target:g} C')
                         if abs(float(s['extruder']['temperature'])-target)<=1:
                             if stable is None: stable=now
-                            if now-stable>=a.soak_time: break
+                            if now-stable>=dwell: break
                         else: stable=None
                         time.sleep(1)
                     before=float(s['extruder']['temperature'])
