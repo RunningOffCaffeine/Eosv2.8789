@@ -47,6 +47,35 @@ git fetch "$REMOTE" "$BRANCH"
 remote_ref="refs/remotes/$REMOTE/$BRANCH"
 git show-ref --verify --quiet "$remote_ref" || die "Missing $remote_ref"
 git cat-file -e "$remote_ref^{commit}" || die 'Fetched reference does not resolve to a commit'
+private_paths=(
+    octoapp.conf octoeverywhere.conf eos-hs103.env scripts/eos-hs103.env
+    .moonraker-sql.db moonraker-sql.db backups/moonraker/ helixscreen/
+    config-20261017-183801.zip moonraker.conf.2026-04-30-1510.bkp
+    .moonraker.conf.bkp moonraker.conf.bak.helixscreen
+)
+
+check_private_restore() {
+    local matches rc current_private current_ignored
+    current_private="$(git ls-tree -r --name-only HEAD -- "${private_paths[@]}")"
+    [[ -z "$current_private" ]] || die 'Current Git history still tracks private paths; complete repository migration first.'
+    current_private="$(git ls-files -- "${private_paths[@]}")"
+    current_ignored="$(git ls-files -ci --exclude-standard)"
+    [[ -z "$current_private" && -z "$current_ignored" ]] || die 'Local private or ignored files remain tracked.'
+    matches="$(git ls-tree -r --name-only "$remote_ref" -- "${private_paths[@]}")"
+    [[ -z "$matches" ]] || die 'Restore target contains known private files.'
+    rc=0
+    matches="$(git ls-tree -r --name-only -z "$remote_ref" | git check-ignore --no-index --stdin -z | tr '\000' '\n')" || rc=$?
+    # pipefail preserves check-ignore failure, including fatal errors.
+    case "$rc" in
+        0|1) ;;
+        *) die 'Could not verify restore target ignore policy.' ;;
+    esac
+    if [[ -n "$matches" ]]; then
+        printf '%s\n' "$matches" >&2
+        die 'Restore target contains locally ignored files.'
+    fi
+}
+check_private_restore
 log "Current local commit: $(git rev-parse --short HEAD)"
 log "GitHub target commit: $(git rev-parse --short "$remote_ref")"
 log 'Tracked changes that would be overwritten:'
@@ -102,7 +131,6 @@ PY
 }
 
 # Preserve current databases before services are stopped.
-stop_if_running klipper
 [[ ! -f "$MOONRAKER_DB" ]] || sqlite_snapshot "$MOONRAKER_DB" "$recovery/moonraker-before.db"
 [[ ! -f "$SPOOLMAN_DB" ]] || sqlite_snapshot "$SPOOLMAN_DB" "$recovery/spoolman-before.db"
 
@@ -118,7 +146,7 @@ fetch_db() {
         log "No database at $git_path in GitHub; current local DB will be kept."
     fi
 }
-fetch_db 'backups/moonraker/moonraker-sql.db' "$recovery/moonraker-from-github.db"
+log 'Moonraker database is private; retaining current local database.'
 fetch_db 'backups/spoolman/spoolman.db' "$recovery/spoolman-from-github.db"
 
 # Explicit retired-file list is committed in GitHub history. After restoring
@@ -158,6 +186,13 @@ for entry in pathlib.Path(manifest).read_text().splitlines():
     if target.is_dir() and not target.is_symlink():
         raise SystemExit('Refusing to remove a directory: ' + entry)
     if target.exists() or target.is_symlink():
+        ignored = subprocess.run(
+            ['git', '-C', str(repo), 'check-ignore', '--no-index', '--quiet', '--', entry]
+        ).returncode
+        if ignored == 0:
+            raise SystemExit('Refusing to retire ignored file: ' + entry)
+        if ignored != 1:
+            raise SystemExit('Could not check ignore policy: ' + entry)
         removals.append(target)
 if mode == 'remove':
     for target in removals:
@@ -180,9 +215,6 @@ if [[ -z "$SPOOLMAN_SERVICE" ]]; then
         if loaded_unit "$candidate"; then SPOOLMAN_SERVICE="$candidate"; break; fi
     done
 fi
-if [[ -f "$recovery/moonraker-from-github.db" ]]; then
-    loaded_unit "$MOONRAKER_SERVICE" || die "Moonraker service '$MOONRAKER_SERVICE' not found; refusing live database replacement."
-fi
 if [[ -f "$recovery/spoolman-from-github.db" ]]; then
     [[ -n "$SPOOLMAN_SERVICE" ]] && loaded_unit "$SPOOLMAN_SERVICE" || die 'Spoolman service not found; refusing live database replacement.'
 fi
@@ -196,10 +228,11 @@ stop_if_running() {
         services_to_restart+=("$unit")
     fi
 }
-[[ ! -f "$recovery/moonraker-from-github.db" ]] || stop_if_running "$MOONRAKER_SERVICE"
+stop_if_running klipper
 [[ ! -f "$recovery/spoolman-from-github.db" ]] || stop_if_running "$SPOOLMAN_SERVICE"
 
 # No git clean: untracked files are intentionally preserved.
+check_private_restore
 log "Restoring tracked config from $remote_ref..."
 git reset --hard "$remote_ref"
 # Tracked obsolete files disappear through the versioned deletion; this only
@@ -221,7 +254,6 @@ replace_db() {
     rm -f "${destination}-wal" "${destination}-shm"
     mv -f "$tmp" "$destination"
 }
-[[ ! -f "$recovery/moonraker-from-github.db" ]] || replace_db "$recovery/moonraker-from-github.db" "$MOONRAKER_DB"
 [[ ! -f "$recovery/spoolman-from-github.db" ]] || replace_db "$recovery/spoolman-from-github.db" "$SPOOLMAN_DB"
 
 log 'Checking symlinks (broken symlinks are reported but not deleted)...'

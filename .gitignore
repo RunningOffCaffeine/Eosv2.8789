@@ -1,3 +1,51 @@
  saved_variables.cfg
  adxl_results/belts/*.csv
  adxl_results/vibrations/*.tar.gz
+# EOS V2.8798 runtime and UI files
+/.moonraker.conf.bkp
+/moonraker.conf.bak.helixscreen
+/helixscreen/
+/.moonraker-sql.db
+/backups/moonraker/
+# Local power management settings
+/scripts/eos-hs103.env
+# Runtime variables
+/saved_variables.cfg
+# Python runtime
+__pycache__/
+*.pyc
+# ADXL results
+adxl_results/belts/*.csv
+adxl_results/vibrations/*.tar.gz
+# EOS V2.8798 private configuration
+*.env
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.pfx
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*.sqlite-wal
+*.sqlite-shm
+*.zip
+*.bkp
+*.bak
+*.bak.*
+/backups/
+/secrets/
+/credentials/
+
+/octoapp.conf
+/octoeverywhere.conf
+
+# Preserve verified Spoolman inventory backups
+!/backups/
+/backups/*
+!/backups/spoolman/
+/backups/spoolman/*
+!/backups/spoolman/spoolman.db

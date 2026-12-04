@@ -17,6 +17,17 @@ failure_context='GitHub backup is NOT confirmed; any local commit remains on dis
 trap 'rc=$?; printf "[EOS backup] FAILED (exit %s, line %s). %s\n" "$rc" "$LINENO" "$failure_context" >&2' ERR
 
 command -v git >/dev/null || die 'git is not installed'
+command -v gitleaks >/dev/null || die 'gitleaks is required in the service PATH'
+PRIVATE_BACKUP="$HOME/eos-security/private-backups"
+mkdir -p "$PRIVATE_BACKUP/moonraker"
+chmod 700 "$PRIVATE_BACKUP" "$PRIVATE_BACKUP/moonraker"
+private_paths=(
+    octoapp.conf octoeverywhere.conf eos-hs103.env scripts/eos-hs103.env
+    .moonraker-sql.db moonraker-sql.db backups/moonraker/ helixscreen/
+    config-20261017-183801.zip moonraker.conf.2026-04-30-1510.bkp
+    .moonraker.conf.bkp moonraker.conf.bak.helixscreen
+)
+
 command -v python3 >/dev/null || die 'python3 is not installed'
 command -v curl >/dev/null || die 'curl is not installed'
 command -v realpath >/dev/null || die 'realpath is not installed'
@@ -67,7 +78,7 @@ PY
 
 log 'Creating consistent database snapshots...'
 if [[ -f "$MOONRAKER_DB" ]]; then
-    sqlite_snapshot "$MOONRAKER_DB" "$REPO/backups/moonraker/moonraker-sql.db"
+    sqlite_snapshot "$MOONRAKER_DB" "$PRIVATE_BACKUP/moonraker/moonraker-sql.db"
     log 'Moonraker database verified and saved.'
 else
     die "Moonraker database not found: $MOONRAKER_DB"
@@ -95,6 +106,17 @@ log 'Including persistent nozzle, filament and build-sheet variables.'
 
 log 'Staging configuration, database snapshots, and symlinks...'
 git add -A -- .
+
+log 'Checking tracked paths for private files...'
+ignored_tracked="$(git ls-files -ci --exclude-standard)"
+known_private="$(git ls-files -- "${private_paths[@]}")"
+if [[ -n "$ignored_tracked" || -n "$known_private" ]]; then
+    printf '%s\n' "$ignored_tracked" "$known_private" >&2
+    die 'Private or ignored files are tracked; refusing GitHub backup.'
+fi
+
+log 'Scanning staged changes for credentials...'
+gitleaks git --staged --redact=100 --max-archive-depth=3 --max-decode-depth=2 "$REPO" || die 'Gitleaks rejected the staged backup.'
 
 # Guard the explicit retirement list against accidentally reintroducing
 # a retired configuration file into new commits.
@@ -143,6 +165,8 @@ fi
 if [[ "$(git rev-parse HEAD)" == "$(git rev-parse "$remote_ref")" ]]; then
     log 'No pending commits; checking the remote directly.'
 else
+    log 'Scanning outgoing commits for credentials...'
+    gitleaks git --redact=100 --max-archive-depth=3 --max-decode-depth=2 --log-opts="$remote_ref..HEAD" "$REPO" || die 'Gitleaks rejected outgoing Git history.'
     log 'Pushing pending commits to GitHub...'
     git push "$REMOTE" "HEAD:refs/heads/$BRANCH"
 fi
@@ -154,11 +178,11 @@ remote_head="$(git ls-remote --exit-code "$REMOTE" "refs/heads/$BRANCH" | awk 'N
 log "SUCCESS: GitHub confirmed at $(git rev-parse --short HEAD)."
 failure_context='Configuration/database commit is confirmed on GitHub. Archive cleanup may be incomplete; no unbacked files should have been removed.'
 
-# Cloud-backed archive cleanup (opt-in via default EOS_CLEAN_ARCHIVES=1).
+# Cloud-backed archive cleanup (opt-in via default EOS_CLEAN_ARCHIVES=0).
 # A .zip/.bkp is eligible ONLY if it is tracked in the exact commit confirmed
 # above, is a regular local file, and still matches its committed blob.
 # Ignore .zip/.bkp files which are untracked, ignored, modified or symlinked.
-if [[ "${EOS_CLEAN_ARCHIVES:-1}" == 1 ]]; then
+if [[ "${EOS_CLEAN_ARCHIVES:-0}" == 1 ]]; then
     archive_paths=()
     while IFS= read -r -d '' path; do
         case "${path,,}" in
